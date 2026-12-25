@@ -58,6 +58,7 @@
 const http = require('http');
 const https = require('https');
 const tls = require('tls');
+const net = require('net');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
@@ -227,7 +228,8 @@ function loadConfigJson() {
     const next = {};
     for (const [id, l] of Object.entries(cfg.lines || {})) {
       const ub = uuidBytes(l.uuid);
-      if (ub && l.path && l.ur_host && l.ur_port) next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id };
+      if (ub && l.path && (l.direct || !l.ur_host)) next[l.path] = { uuidBuf: ub, direct: true, id };
+      else if (ub && l.path && l.ur_host && l.ur_port) next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id };
     }
     if (Object.keys(next).length) { LINES = next; console.log('config loaded (CONFIG_JSON):', Object.keys(next).join(',')); return true; }
   } catch (e) { console.error('CONFIG_JSON parse failed'); }
@@ -275,7 +277,9 @@ function fetchConfig(url, redirectsLeft) {
         const next = {};
         for (const [id, l] of Object.entries(cfg.lines || {})) {
           const ub = uuidBytes(l.uuid);
-          if (ub && l.path && l.ur_host && l.ur_port) {
+          if (ub && l.path && (l.direct || !l.ur_host)) {
+            next[l.path] = { uuidBuf: ub, direct: true, id };
+          } else if (ub && l.path && l.ur_host && l.ur_port) {
             next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id };
           }
         }
@@ -339,7 +343,7 @@ function warmEvict(key, entry) {
 }
 
 function warmRefill(line) {
-  if (!WARM_POOL || WARM_POOL_SIZE === 0) return;
+  if (line.direct || !WARM_POOL || WARM_POOL_SIZE === 0) return;
   const key = warmKey(line);
   let pool = warmPools.get(key);
   if (!pool) { pool = []; warmPools.set(key, pool); }
@@ -387,7 +391,7 @@ function warmAcquire(line) {
 // Drop pools whose line vanished or rotated, refill the rest.
 function warmSyncPools() {
   if (!WARM_POOL) return;
-  const live = new Set(Object.values(LINES).map(warmKey));
+  const live = new Set(Object.values(LINES).filter(l => !l.direct).map(warmKey));
   for (const [key, pool] of warmPools) {
     if (!live.has(key)) {
       for (const e of pool) if (e.sock) e.sock.destroy();
@@ -459,7 +463,28 @@ function dialAttempt(line, host, port, cb) {
 // only an all-attempts failure counts once toward the threshold.
 const lastRealDialAt = new Map(); // line.id -> ms, real (non-probe) dials only
 
+// Direct line: relay dials target itself (datacenter egress, low latency).
+// Target-side failures are neutral for self-heal: they say nothing about
+// relay health, so they neither count toward nor reset the watchdog.
+function dialDirect(line, host, port, cb, isProbe) {
+  const t0 = Date.now();
+  const sock = net.connect({ host, port, autoSelectFamily: true });
+  let done = false;
+  const finish = (err) => {
+    if (done) return; done = true;
+    if (!isProbe) lastRealDialAt.set(line.id, Date.now());
+    if (err) { sock.destroy(); const e = new Error(err); e.kind = 'error'; cb(e); return; }
+    sock.removeAllListeners('error'); sock.setTimeout(0);
+    noteDialSuccess(Date.now() - t0);
+    cb(null, sock, null);
+  };
+  sock.setTimeout(Math.min(DIAL_TIMEOUT_MS, 15000), () => finish('direct timeout'));
+  sock.on('error', (e) => finish(e.message));
+  sock.on('connect', () => finish(null));
+}
+
 function dialViaProxy(line, host, port, cb, isProbe) {
+  if (line.direct) return dialDirect(line, host, port, cb, isProbe);
   const dialT0 = Date.now();
   const maxAttempts = DIAL_RACE ? DIAL_RACE_MAX : 1;
   const attempts = [];
